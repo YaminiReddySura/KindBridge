@@ -1,0 +1,6 @@
+{
+  "name": "NGO Donation Management System",
+  "description": "A professional NGO donation management system with an authentic green and white aesthetic, featuring secure user authentication, interactive donation campaigns, verified donation tax receipts, volunteer network, and administrative controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
