@@ -15,7 +15,7 @@ import volunteerRoutes from "./server/routes/volunteerRoutes";
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   // Global middlewares
   app.use(express.json());
