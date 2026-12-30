@@ -1,7 +1,7 @@
 import { Router, Response } from "express";
 import bcryptjs from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { db } from "../database/db";
+import { pool } from "../database/postgres";
 import { authenticateUser, requireAdmin, AuthenticatedRequest } from "../middleware/auth";
 
 const router = Router();
@@ -17,23 +17,27 @@ router.post("/register", async (req, res) => {
 
   try {
     // Check if user already exists
-    const existingUser = db.findUserByEmail(email);
-    if (existingUser) {
+    const existingResult = await pool.query(
+      "SELECT id FROM users WHERE LOWER(email) = LOWER($1)",
+      [email]
+    );
+    if (existingResult.rows.length > 0) {
       return res.status(400).json({ message: "A user with this email already exists." });
     }
 
     // Hash the password
     const salt = bcryptjs.genSaltSync(10);
     const hashedPassword = bcryptjs.hashSync(password, salt);
+    const avatar = `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(name)}`;
 
     // Add user
-    const newUser = db.addUser({
-      name,
-      email,
-      password: hashedPassword,
-      role: "user",
-      avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(name)}`,
-    });
+    const insertResult = await pool.query(
+      `INSERT INTO users (name, email, password, role, avatar)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, name, email, role, avatar, created_at`,
+      [name, email, hashedPassword, "user", avatar]
+    );
+    const newUser = insertResult.rows[0];
 
     // Generate JWT
     const token = jwt.sign(
@@ -42,12 +46,10 @@ router.post("/register", async (req, res) => {
       { expiresIn: "7d" }
     );
 
-    const { password: _, ...userResponse } = newUser;
-
     return res.status(210).json({
       message: "Registration successful!",
       token,
-      user: userResponse,
+      user: newUser,
     });
   } catch (error) {
     console.error("Register Error:", error);
@@ -64,7 +66,11 @@ router.post("/login", async (req, res) => {
   }
 
   try {
-    const user = db.findUserByEmail(email);
+    const result = await pool.query(
+      "SELECT id, name, email, password, role, avatar, created_at FROM users WHERE LOWER(email) = LOWER($1)",
+      [email]
+    );
+    const user = result.rows[0];
     if (!user || !user.password) {
       return res.status(401).json({ message: "Invalid email or password." });
     }
@@ -105,32 +111,58 @@ router.put("/profile/edit", authenticateUser, async (req: AuthenticatedRequest, 
   const userId = req.user!.id;
 
   try {
-    const updates: any = {};
-    if (name) updates.name = name;
-    if (avatar) updates.avatar = avatar;
-    
+    const fields: string[] = [];
+    const values: any[] = [];
+    let paramIndex = 1;
+
+    if (name) {
+      fields.push(`name = $${paramIndex++}`);
+      values.push(name);
+    }
+    if (avatar) {
+      fields.push(`avatar = $${paramIndex++}`);
+      values.push(avatar);
+    }
+
     if (email && email.toLowerCase() !== req.user!.email.toLowerCase()) {
-      const existing = db.findUserByEmail(email);
-      if (existing) {
+      const existingResult = await pool.query(
+        "SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id <> $2",
+        [email, userId]
+      );
+      if (existingResult.rows.length > 0) {
         return res.status(400).json({ message: "This email is already in use by another account." });
       }
-      updates.email = email;
+      fields.push(`email = $${paramIndex++}`);
+      values.push(email);
     }
 
     if (password) {
       const salt = bcryptjs.genSaltSync(10);
-      updates.password = bcryptjs.hashSync(password, salt);
+      const hashedPassword = bcryptjs.hashSync(password, salt);
+      fields.push(`password = $${paramIndex++}`);
+      values.push(hashedPassword);
     }
 
-    const updatedUser = db.updateUser(userId, updates);
-    if (!updatedUser) {
+    if (fields.length === 0) {
+      return res.json({
+        message: "Profile updated successfully!",
+        user: req.user,
+      });
+    }
+
+    values.push(userId);
+    const updateResult = await pool.query(
+      `UPDATE users SET ${fields.join(", ")} WHERE id = $${paramIndex} RETURNING id, name, email, role, avatar, created_at`,
+      values
+    );
+
+    if (updateResult.rows.length === 0) {
       return res.status(404).json({ message: "User not found." });
     }
 
-    const { password: _, ...userResponse } = updatedUser;
     return res.json({
       message: "Profile updated successfully!",
-      user: userResponse,
+      user: updateResult.rows[0],
     });
   } catch (error) {
     console.error("Update Profile Error:", error);
@@ -139,25 +171,41 @@ router.put("/profile/edit", authenticateUser, async (req: AuthenticatedRequest, 
 });
 
 // 5. Admin View Users (Admin Only)
-router.get("/users", authenticateUser, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-  const users = db.getUsers().map(({ password, ...u }) => u);
-  return res.json({ users });
+router.get("/users", authenticateUser, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const result = await pool.query(
+      "SELECT id, name, email, role, avatar, created_at FROM users ORDER BY id ASC"
+    );
+    return res.json({ users: result.rows });
+  } catch (error) {
+    console.error("View Users Error:", error);
+    return res.status(500).json({ message: "Internal server error loading users." });
+  }
 });
 
 // 6. Admin Delete User (Admin Only)
-router.delete("/users/:id", authenticateUser, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-  const targetId = parseInt(req.params.id);
-  
+router.delete("/users/:id", authenticateUser, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  const targetId = parseInt(req.params.id, 10);
+
+  if (isNaN(targetId)) {
+    return res.status(400).json({ message: "Invalid user ID." });
+  }
+
   if (targetId === req.user!.id) {
     return res.status(400).json({ message: "You cannot delete your own admin account." });
   }
 
-  const deleted = db.deleteUser(targetId);
-  if (!deleted) {
-    return res.status(404).json({ message: "User not found." });
-  }
+  try {
+    const result = await pool.query("DELETE FROM users WHERE id = $1 RETURNING id", [targetId]);
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: "User not found." });
+    }
 
-  return res.json({ message: "User account deleted successfully." });
+    return res.json({ message: "User account deleted successfully." });
+  } catch (error) {
+    console.error("Delete User Error:", error);
+    return res.status(500).json({ message: "Internal server error deleting user." });
+  }
 });
 
 export default router;

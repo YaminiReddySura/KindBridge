@@ -1,67 +1,79 @@
 import { Router, Response } from "express";
-import { db } from "../database/db";
+import { pool } from "../database/postgres";
 import { authenticateUser, requireAdmin, AuthenticatedRequest } from "../middleware/auth";
 
 const router = Router();
 
+function formatCampaign(row: any) {
+  return {
+    ...row,
+    goal_amount: Number(row.goal_amount),
+    raised_amount: Number(row.raised_amount ?? 0),
+  };
+}
+
 // 1. Get All Categories (Public)
-router.get("/categories", (req, res) => {
+router.get("/categories", async (req, res) => {
   try {
-    const categories = db.getCategories();
-    return res.json({ categories });
+    const result = await pool.query(
+      "SELECT id, name, description, created_at FROM categories ORDER BY id ASC"
+    );
+    return res.json({ categories: result.rows });
   } catch (error) {
+    console.error("Get Categories Error:", error);
     return res.status(500).json({ message: "Failed to load categories." });
   }
 });
 
 // 2. Get All Campaigns (Public - with Search and Filters)
-router.get("/", (req, res) => {
+router.get("/", async (req, res) => {
   const { category, search, status } = req.query;
 
   try {
-    let campaigns = db.getCampaigns();
-    const categories = db.getCategories();
+    const conditions: string[] = [];
+    const values: any[] = [];
+    let paramIndex = 1;
 
-    // Attach category name to each campaign
-    let campaignsWithCategory = campaigns.map((c) => {
-      const cat = categories.find((cat) => cat.id === c.category_id);
-      return {
-        ...c,
-        category_name: cat ? cat.name : "Uncategorized",
-      };
-    });
-
-    // Apply category filter (can be id or category name)
     if (category) {
-      const catId = parseInt(category as string);
+      const catId = parseInt(category as string, 10);
       if (!isNaN(catId)) {
-        campaignsWithCategory = campaignsWithCategory.filter((c) => c.category_id === catId);
+        conditions.push(`c.category_id = $${paramIndex++}`);
+        values.push(catId);
       } else {
-        campaignsWithCategory = campaignsWithCategory.filter(
-          (c) => c.category_name.toLowerCase() === (category as string).toLowerCase()
-        );
+        conditions.push(`LOWER(cat.name) = LOWER($${paramIndex++})`);
+        values.push(category as string);
       }
     }
 
-    // Apply status filter
-    if (status) {
-      campaignsWithCategory = campaignsWithCategory.filter(
-        (c) => c.status === (status as string).toLowerCase()
-      );
+     if (status && status !== "all") {
+      conditions.push(`LOWER(c.status) = LOWER($${paramIndex++})`);
+      values.push(status as string);
     }
 
-    // Apply text search filter
     if (search) {
-      const query = (search as string).toLowerCase();
-      campaignsWithCategory = campaignsWithCategory.filter(
-        (c) =>
-          c.title.toLowerCase().includes(query) ||
-          c.description.toLowerCase().includes(query) ||
-          c.category_name.toLowerCase().includes(query)
+      const searchPattern = `%${search as string}%`;
+      conditions.push(
+        `(c.title ILIKE $${paramIndex} OR c.description ILIKE $${paramIndex} OR COALESCE(cat.name, '') ILIKE $${paramIndex})`
       );
+      values.push(searchPattern);
+      paramIndex++;
     }
 
-    return res.json({ campaigns: campaignsWithCategory });
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const result = await pool.query(
+      `SELECT c.id, c.title, c.description, c.goal_amount, c.raised_amount,
+              c.category_id, c.image_url, TO_CHAR(c.deadline, 'YYYY-MM-DD') AS deadline,
+              c.status, c.created_at, COALESCE(cat.name, 'Uncategorized') AS category_name
+       FROM campaigns c
+       LEFT JOIN categories cat ON c.category_id = cat.id
+       ${whereClause}
+       ORDER BY c.id ASC`,
+      values
+    );
+
+    const campaigns = result.rows.map(formatCampaign);
+    return res.json({ campaigns });
   } catch (error) {
     console.error("Get Campaigns Error:", error);
     return res.status(500).json({ message: "Failed to load campaigns." });
@@ -69,32 +81,47 @@ router.get("/", (req, res) => {
 });
 
 // 3. Get Single Campaign Details (Public)
-router.get("/:id", (req, res) => {
-  const id = parseInt(req.params.id);
+router.get("/:id", async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+
+  if (isNaN(id)) {
+    return res.status(404).json({ message: "Campaign not found." });
+  }
 
   try {
-    const campaign = db.findCampaignById(id);
-    if (!campaign) {
+    const campaignResult = await pool.query(
+      `SELECT c.id, c.title, c.description, c.goal_amount, c.raised_amount,
+              c.category_id, c.image_url, TO_CHAR(c.deadline, 'YYYY-MM-DD') AS deadline,
+              c.status, c.created_at, COALESCE(cat.name, 'Uncategorized') AS category_name
+       FROM campaigns c
+       LEFT JOIN categories cat ON c.category_id = cat.id
+       WHERE c.id = $1`,
+      [id]
+    );
+
+    if (campaignResult.rows.length === 0) {
       return res.status(404).json({ message: "Campaign not found." });
     }
 
-    const categories = db.getCategories();
-    const cat = categories.find((c) => c.id === campaign.category_id);
+    const donationsResult = await pool.query(
+      `SELECT id, amount, donor_name, created_at
+       FROM donations
+       WHERE campaign_id = $1 AND status = 'success'
+       ORDER BY created_at DESC`,
+      [id]
+    );
 
-    // Get donations for this specific campaign, sorted newest first
-    const campaignDonations = db.getDonations()
-      .filter((d) => d.campaign_id === id && d.status === "success")
-      .map(({ id, amount, donor_name, created_at }) => ({ id, amount, donor_name, created_at }))
-      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    const campaignDonations = donationsResult.rows.map((d) => ({
+      ...d,
+      amount: Number(d.amount),
+    }));
 
     return res.json({
-      campaign: {
-        ...campaign,
-        category_name: cat ? cat.name : "Uncategorized",
-      },
+      campaign: formatCampaign(campaignResult.rows[0]),
       donations: campaignDonations,
     });
   } catch (error) {
+    console.error("Get Campaign Details Error:", error);
     return res.status(500).json({ message: "Failed to load campaign details." });
   }
 });
@@ -109,25 +136,30 @@ router.post("/", authenticateUser, requireAdmin, async (req: AuthenticatedReques
 
   try {
     const parsedGoal = parseFloat(goal_amount);
-    const parsedCategoryId = parseInt(category_id);
+    const parsedCategoryId = parseInt(category_id, 10);
 
     if (isNaN(parsedGoal) || parsedGoal <= 0) {
       return res.status(400).json({ message: "Goal amount must be a positive number." });
     }
 
-    const newCampaign = db.addCampaign({
-      title,
-      description,
-      goal_amount: parsedGoal,
-      category_id: parsedCategoryId,
-      image_url: image_url || "https://images.unsplash.com/photo-1488521787991-ed7bbaae773c?q=80&w=800&auto=format&fit=crop",
-      deadline,
-      status: "active",
-    });
+    if (isNaN(parsedCategoryId)) {
+      return res.status(400).json({ message: "Valid category ID is required." });
+    }
+
+    const finalImageUrl =
+      image_url || "https://images.unsplash.com/photo-1488521787991-ed7bbaae773c?q=80&w=800&auto=format&fit=crop";
+
+    const result = await pool.query(
+      `INSERT INTO campaigns (title, description, goal_amount, raised_amount, category_id, image_url, deadline, status)
+       VALUES ($1, $2, $3, 0, $4, $5, $6, 'active')
+       RETURNING id, title, description, goal_amount, raised_amount, category_id, image_url,
+                 TO_CHAR(deadline, 'YYYY-MM-DD') AS deadline, status, created_at`,
+      [title, description, parsedGoal, parsedCategoryId, finalImageUrl, deadline]
+    );
 
     return res.status(210).json({
       message: "Campaign created successfully!",
-      campaign: newCampaign,
+      campaign: formatCampaign(result.rows[0]),
     });
   } catch (error) {
     console.error("Create Campaign Error:", error);
@@ -137,38 +169,87 @@ router.post("/", authenticateUser, requireAdmin, async (req: AuthenticatedReques
 
 // 5. Update Campaign (Admin Only)
 router.put("/:id", authenticateUser, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-  const campaignId = parseInt(req.params.id);
+  const campaignId = parseInt(req.params.id, 10);
   const { title, description, goal_amount, category_id, image_url, deadline, status } = req.body;
 
+  if (isNaN(campaignId)) {
+    return res.status(404).json({ message: "Campaign not found." });
+  }
+
   try {
-    const campaign = db.findCampaignById(campaignId);
-    if (!campaign) {
+    const existingResult = await pool.query("SELECT id FROM campaigns WHERE id = $1", [campaignId]);
+    if (existingResult.rows.length === 0) {
       return res.status(404).json({ message: "Campaign not found." });
     }
 
-    const updates: any = {};
-    if (title) updates.title = title;
-    if (description) updates.description = description;
-    if (image_url) updates.image_url = image_url;
-    if (deadline) updates.deadline = deadline;
-    if (status) updates.status = status;
+    const fields: string[] = [];
+    const values: any[] = [];
+    let paramIndex = 1;
+
+    if (title) {
+      fields.push(`title = $${paramIndex++}`);
+      values.push(title);
+    }
+    if (description) {
+      fields.push(`description = $${paramIndex++}`);
+      values.push(description);
+    }
+    if (image_url) {
+      fields.push(`image_url = $${paramIndex++}`);
+      values.push(image_url);
+    }
+    if (deadline) {
+      fields.push(`deadline = $${paramIndex++}`);
+      values.push(deadline);
+    }
+    if (status) {
+      fields.push(`status = $${paramIndex++}`);
+      values.push(status);
+    }
 
     if (goal_amount) {
       const parsedGoal = parseFloat(goal_amount);
       if (isNaN(parsedGoal) || parsedGoal <= 0) {
         return res.status(400).json({ message: "Goal amount must be a positive number." });
       }
-      updates.goal_amount = parsedGoal;
+      fields.push(`goal_amount = $${paramIndex++}`);
+      values.push(parsedGoal);
     }
 
     if (category_id) {
-      updates.category_id = parseInt(category_id);
+      const parsedCategoryId = parseInt(category_id, 10);
+      if (!isNaN(parsedCategoryId)) {
+        fields.push(`category_id = $${paramIndex++}`);
+        values.push(parsedCategoryId);
+      }
     }
 
-    const updatedCampaign = db.updateCampaign(campaignId, updates);
+    if (fields.length === 0) {
+      const current = await pool.query(
+        `SELECT id, title, description, goal_amount, raised_amount, category_id, image_url,
+                TO_CHAR(deadline, 'YYYY-MM-DD') AS deadline, status, created_at
+         FROM campaigns WHERE id = $1`,
+        [campaignId]
+      );
+      return res.json({
+        message: "Campaign updated successfully!",
+        campaign: formatCampaign(current.rows[0]),
+      });
+    }
+
+    values.push(campaignId);
+    const updateResult = await pool.query(
+      `UPDATE campaigns
+       SET ${fields.join(", ")}
+       WHERE id = $${paramIndex}
+       RETURNING id, title, description, goal_amount, raised_amount, category_id, image_url,
+                 TO_CHAR(deadline, 'YYYY-MM-DD') AS deadline, status, created_at`,
+      values
+    );
+
     return res.json({
       message: "Campaign updated successfully!",
-      campaign: updatedCampaign,
+      campaign: formatCampaign(updateResult.rows[0]),
     });
   } catch (error) {
     console.error("Update Campaign Error:", error);
@@ -177,16 +258,37 @@ router.put("/:id", authenticateUser, requireAdmin, async (req: AuthenticatedRequ
 });
 
 // 6. Delete Campaign (Admin Only)
-router.delete("/:id", authenticateUser, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
-  const campaignId = parseInt(req.params.id);
+router.delete("/:id", authenticateUser, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  const campaignId = parseInt(req.params.id, 10);
+
+  if (isNaN(campaignId)) {
+    return res.status(404).json({ message: "Campaign not found." });
+  }
 
   try {
-    const deleted = db.deleteCampaign(campaignId);
-    if (!deleted) {
+    // Prevent accidental deletion of campaigns that have donation history
+    const donationCheck = await pool.query(
+      "SELECT COUNT(*)::int AS count FROM donations WHERE campaign_id = $1",
+      [campaignId]
+    );
+    if (donationCheck.rows[0].count > 0) {
+      return res.status(400).json({
+        message: "Cannot delete a campaign that has existing donation history. Please pause or mark it completed instead.",
+      });
+    }
+
+    const result = await pool.query("DELETE FROM campaigns WHERE id = $1 RETURNING id", [campaignId]);
+    if (result.rows.length === 0) {
       return res.status(404).json({ message: "Campaign not found." });
     }
     return res.json({ message: "Campaign deleted successfully." });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.code === "23503") {
+      return res.status(400).json({
+        message: "Cannot delete a campaign that has existing donation history.",
+      });
+    }
+    console.error("Delete Campaign Error:", error);
     return res.status(500).json({ message: "Failed to delete campaign." });
   }
 });

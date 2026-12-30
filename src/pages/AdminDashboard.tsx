@@ -642,19 +642,25 @@ export const AdminDashboard: React.FC = () => {
                             {camp.status}
                           </span>
                         </td>
-                        <td className="p-4 text-right flex justify-end gap-1.5">
-                          <button
-                            onClick={() => handleEditCampaignClick(camp)}
-                            className="p-1.5 text-gray-500 hover:text-green-700 hover:bg-green-50 rounded-full border border-gray-200 hover:border-green-200 transition-colors"
-                          >
-                            <Edit2 className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            onClick={() => handleDeleteCampaign(camp.id)}
-                            className="p-1.5 text-red-500 hover:text-white hover:bg-red-600 rounded-full border border-gray-200 hover:border-red-600 transition-colors"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                        <td className="p-4 text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleEditCampaignClick(camp)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-gray-700 bg-white hover:text-green-700 hover:bg-green-50 rounded-lg border border-gray-200 hover:border-green-300 transition-colors whitespace-nowrap"
+                            >
+                              <Edit2 className="h-3.5 w-3.5 shrink-0" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteCampaign(camp.id)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-600 bg-red-50/50 hover:text-white hover:bg-red-600 rounded-lg border border-red-200 hover:border-red-600 transition-colors whitespace-nowrap"
+                            >
+                              <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                              <span>Delete</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}

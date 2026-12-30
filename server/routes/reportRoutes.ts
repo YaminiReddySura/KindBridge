@@ -1,28 +1,61 @@
 import { Router, Response } from "express";
-import { db } from "../database/db";
+import { pool } from "../database/postgres";
 import { authenticateUser, requireAdmin, AuthenticatedRequest } from "../middleware/auth";
 
 const router = Router();
 
-router.get("/summary", authenticateUser, requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+router.get("/summary", authenticateUser, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const donations = db.getDonations();
-    const campaigns = db.getCampaigns();
-    const users = db.getUsers();
-    const categories = db.getCategories();
+    const [
+      totalsResult,
+      campaignStatsResult,
+      usersCountResult,
+      donationsDatesResult,
+      campaignsResult,
+      categoryChartResult,
+      topDonorsResult,
+    ] = await Promise.all([
+      pool.query("SELECT COALESCE(SUM(amount), 0) AS total_donated FROM donations"),
+      pool.query(
+        `SELECT
+           COUNT(*) FILTER (WHERE status = 'active')::int AS active_count,
+           COUNT(*) FILTER (WHERE status = 'completed')::int AS completed_count
+         FROM campaigns`
+      ),
+      pool.query("SELECT COUNT(*)::int AS users_count FROM users WHERE role = 'user'"),
+      pool.query("SELECT amount, created_at FROM donations"),
+      pool.query("SELECT title, goal_amount, raised_amount FROM campaigns ORDER BY id ASC"),
+      pool.query(
+        `SELECT cat.name, COALESCE(SUM(d.amount), 0) AS value
+         FROM categories cat
+         LEFT JOIN campaigns c ON c.category_id = cat.id
+         LEFT JOIN donations d ON d.campaign_id = c.id
+         GROUP BY cat.id, cat.name
+         HAVING COALESCE(SUM(d.amount), 0) > 0
+         ORDER BY cat.id ASC`
+      ),
+      pool.query(
+        `SELECT MAX(donor_name) AS name,
+                donor_email AS email,
+                SUM(amount) AS total_amount,
+                COUNT(*)::int AS count
+         FROM donations
+         GROUP BY donor_email
+         ORDER BY total_amount DESC
+         LIMIT 5`
+      ),
+    ]);
 
     // 1. Basic Stats Card Numbers
-    const totalDonated = donations.reduce((sum, d) => sum + d.amount, 0);
-    const activeCampaignsCount = campaigns.filter((c) => c.status === "active").length;
-    const completedCampaignsCount = campaigns.filter((c) => c.status === "completed").length;
-    const usersCount = users.filter((u) => u.role === "user").length;
+    const totalDonated = Number(totalsResult.rows[0]?.total_donated ?? 0);
+    const activeCampaignsCount = campaignStatsResult.rows[0]?.active_count ?? 0;
+    const completedCampaignsCount = campaignStatsResult.rows[0]?.completed_count ?? 0;
+    const usersCount = usersCountResult.rows[0]?.users_count ?? 0;
 
     // 2. Monthly Donation Distribution (For Line/Area Charts)
-    // We'll aggregate donations by Month-Year over the last 6 months
     const monthlyDonations: { [key: string]: number } = {};
     const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    
-    // Initialize last 6 months with 0
+
     for (let i = 5; i >= 0; i--) {
       const d = new Date();
       d.setMonth(d.getMonth() - i);
@@ -30,11 +63,11 @@ router.get("/summary", authenticateUser, requireAdmin, (req: AuthenticatedReques
       monthlyDonations[label] = 0;
     }
 
-    donations.forEach((donation) => {
+    donationsDatesResult.rows.forEach((donation) => {
       const d = new Date(donation.created_at);
       const label = `${monthNames[d.getMonth()]} ${d.getFullYear().toString().slice(-2)}`;
       if (monthlyDonations[label] !== undefined) {
-        monthlyDonations[label] += donation.amount;
+        monthlyDonations[label] += Number(donation.amount);
       }
     });
 
@@ -44,54 +77,30 @@ router.get("/summary", authenticateUser, requireAdmin, (req: AuthenticatedReques
     }));
 
     // 3. Campaign Performance Summary (Goal vs Raised for Recharts Bar Chart)
-    const campaignSummary = campaigns.map((c) => ({
-      title: c.title.length > 25 ? c.title.substring(0, 22) + "..." : c.title,
-      goal: c.goal_amount,
-      raised: c.raised_amount,
-      percentage: Math.min(100, Math.round((c.raised_amount / c.goal_amount) * 100)),
-    }));
+    const campaignSummary = campaignsResult.rows.map((c) => {
+      const goal = Number(c.goal_amount);
+      const raised = Number(c.raised_amount ?? 0);
+      return {
+        title: c.title.length > 25 ? c.title.substring(0, 22) + "..." : c.title,
+        goal,
+        raised,
+        percentage: goal > 0 ? Math.min(100, Math.round((raised / goal) * 100)) : 0,
+      };
+    });
 
     // 4. Category Wise Distribution (For Pie Chart)
-    const categoryDistributionMap: { [key: string]: number } = {};
-    categories.forEach((cat) => {
-      categoryDistributionMap[cat.name] = 0;
-    });
-
-    donations.forEach((donation) => {
-      const campaign = campaigns.find((c) => c.id === donation.campaign_id);
-      if (campaign) {
-        const cat = categories.find((c) => c.id === campaign.category_id);
-        if (cat) {
-          categoryDistributionMap[cat.name] += donation.amount;
-        }
-      }
-    });
-
-    const categoryChartData = Object.keys(categoryDistributionMap).map((catName) => ({
-      name: catName,
-      value: categoryDistributionMap[catName],
-    })).filter((item) => item.value > 0);
+    const categoryChartData = categoryChartResult.rows.map((row) => ({
+      name: row.name,
+      value: Number(row.value),
+    }));
 
     // 5. Top Donors Ranking
-    // Group donations by donor email
-    const donorGroups: { [email: string]: { name: string; email: string; totalAmount: number; count: number } } = {};
-    donations.forEach((d) => {
-      if (donorGroups[d.donor_email]) {
-        donorGroups[d.donor_email].totalAmount += d.amount;
-        donorGroups[d.donor_email].count += 1;
-      } else {
-        donorGroups[d.donor_email] = {
-          name: d.donor_name,
-          email: d.donor_email,
-          totalAmount: d.amount,
-          count: 1,
-        };
-      }
-    });
-
-    const topDonors = Object.values(donorGroups)
-      .sort((a, b) => b.totalAmount - a.totalAmount)
-      .slice(0, 5);
+    const topDonors = topDonorsResult.rows.map((row) => ({
+      name: row.name,
+      email: row.email,
+      totalAmount: Number(row.total_amount),
+      count: row.count,
+    }));
 
     return res.json({
       summary: {
