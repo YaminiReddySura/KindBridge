@@ -1,5 +1,5 @@
 // Centralized API Service for communicating with Express Backend
-const API_BASE_URL = "/api";
+const API_BASE_URL = `${(import.meta.env.VITE_API_URL || "").replace(/\/$/, "")}/api`;
 
 function getHeaders(): HeadersInit {
   const token = localStorage.getItem("ngo_token");
@@ -210,3 +210,4 @@ export const api = {
     },
   },
 };
+
