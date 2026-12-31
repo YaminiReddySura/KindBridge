@@ -1,3 +1,4 @@
+import cors from "cors";
 import express from "express";
 import path from "path";
 import dotenv from "dotenv";
@@ -15,6 +16,15 @@ import volunteerRoutes from "./server/routes/volunteerRoutes";
 
 async function startServer() {
   const app = express();
+  app.use(cors({
+  origin: [
+    "https://kind-bridge-nine.vercel.app",
+    "https://kind-bridge-git-main-ngo-4e6c.vercel.app",
+    "http://localhost:5173"
+  ],
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"]
+}));
   const PORT = Number(process.env.PORT) || 3000;
 
   // Global middlewares
